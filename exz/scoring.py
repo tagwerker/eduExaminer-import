@@ -26,6 +26,13 @@ Zwei Schemata:
 
     Maximum  n * PLUS,  Minimum  -n * MINUS - beides unabhaengig von k.
     n=4, PLUS=1, MINUS=0,5 -> Maximum +4, Minimum -2.
+
+Single Choice (eduExaminer "Multiple Choice", genau eine Antwort waehlbar)
+hat keine Formel, sondern zwei frei einstellbare Werte - wie die Punktzahl
+offener Fragen:
+
+    richtige Antwort gewaehlt  -> SINGLE_POINTS   (Voreinstellung 2)
+    sonst (falsch oder leer)   -> SINGLE_WRONG    (Voreinstellung 0)
 """
 from __future__ import annotations
 
@@ -40,12 +47,14 @@ POINTS_PER_OPTION = 1.0
 DEFAULT_TOTAL = 4.0            # nur noch als fester Ueberschreibwert
 DEFAULT_DECIMALS = 3
 DEFAULT_ESSAY_POINTS = 4.0
+DEFAULT_SINGLE_POINTS = 2.0    # Single Choice: richtige Antwort gewaehlt
+DEFAULT_SINGLE_WRONG = 0.0     # Single Choice: falsche Antwort oder leer
 SCHEMES = ("balanced", "symmetric")
 
 
 @dataclass
 class Points:
-    kind: str                  # "choice" | "essay"
+    kind: str                  # "choice" | "single" | "essay"
     correct: Decimal           # richtige Antwort angekreuzt
     wrong: Decimal             # falsche Antwort angekreuzt
     correct_unticked: Decimal  # richtige Antwort NICHT angekreuzt
@@ -63,6 +72,8 @@ class Points:
         """Beste Antwort. Bei Essay-Fragen die volle Punktzahl."""
         if self.kind == "essay":
             return self.total
+        if self.kind == "single":
+            return max(self.correct, self.wrong)
         return self.correct * self.n_correct + self.wrong_unticked * self.n_wrong
 
     @property
@@ -70,6 +81,8 @@ class Points:
         """Schlechteste Antwort. Bei Essay-Fragen 0."""
         if self.kind == "essay":
             return Decimal(0)
+        if self.kind == "single":
+            return min(self.correct, self.wrong)
         return self.correct_unticked * self.n_correct + self.wrong * self.n_wrong
 
     @property
@@ -77,6 +90,8 @@ class Points:
         """Nichts angekreuzt bzw. nichts geschrieben."""
         if self.kind == "essay":
             return Decimal(0)
+        if self.kind == "single":
+            return self.wrong            # leer zaehlt wie falsch
         return (self.correct_unticked * self.n_correct
                 + self.wrong_unticked * self.n_wrong)
 
@@ -85,6 +100,12 @@ class Points:
         """Erwartungswert, wenn jede Option mit 50 % angekreuzt wird."""
         if self.kind == "essay":
             return Decimal(0)
+        if self.kind == "single":
+            # eine von n Antworten zufaellig gewaehlt
+            if not self.n_options:
+                return Decimal(0)
+            return (self.correct + self.wrong * (self.n_options - 1)) \
+                / Decimal(self.n_options)
         half = Decimal("0.5")
         per_correct = half * (self.correct + self.correct_unticked)
         per_wrong = half * (self.wrong + self.wrong_unticked)
@@ -171,6 +192,30 @@ def compute_essay(
         total=total,
         n_options=0,
         n_correct=0,
+    )
+
+
+def compute_single(
+    n_options: int,
+    points: float = DEFAULT_SINGLE_POINTS,
+    wrong: float = DEFAULT_SINGLE_WRONG,
+    decimals: int = DEFAULT_DECIMALS,
+) -> Points:
+    """Single Choice: feste Punkte fuer die richtige Antwort, sonst 'wrong'.
+
+    Es gibt nur eine Entscheidung je Frage, deshalb keine Formel und keine
+    Werte je Antwortoption - eduExaminer kennt dafuer genau zwei Zahlen.
+    """
+    zero = Decimal(0)
+    return Points(
+        kind="single",
+        correct=_round(Decimal(str(points)), decimals),
+        wrong=_round(Decimal(str(wrong)), decimals),
+        correct_unticked=zero,
+        wrong_unticked=zero,
+        total=Decimal(str(points)),
+        n_options=n_options,
+        n_correct=1,
     )
 
 

@@ -5,9 +5,9 @@ Zwei Layouts kommen in der Praxis vor und werden automatisch erkannt:
   TCExam-Vorlage : A=Nr  B=Frage  C=Typ  D/E F/G H/I ... (Antwort, true/false)
   Kurzform       : A=Frage  B=Typ                       (offene Fragen)
 
-Die Erkennung sucht die Spalte, in der Typangaben wie "multiple" oder
-"freeanswer" stehen; daraus ergibt sich alles Weitere. Eine Kopfzeile darf
-vorhanden sein oder fehlen.
+Die Erkennung sucht die Spalte, in der Typangaben wie "multiple", "single"
+oder "freeanswer" stehen; daraus ergibt sich alles Weitere. Eine Kopfzeile darf
+vorhanden sein oder fehlen - sie wird geprueft und nie als Frage gelesen.
 """
 from __future__ import annotations
 
@@ -28,6 +28,12 @@ TYPE_ALIASES = {
     "multipleresponse": "multiple",
     "mc": "multiple",
     "mehrfachauswahl": "multiple",
+    "single": "single",
+    "singlechoice": "single",
+    "single choice": "single",
+    "sc": "single",
+    "einfachauswahl": "single",
+    "einzelauswahl": "single",
     "freeanswer": "essay",
     "free answer": "essay",
     "freetext": "essay",
@@ -47,6 +53,30 @@ FALSE_WORDS = {
     "false", "falsch", "f", "0", "", "nein", "n", "no",
     "incorrect", "faux", "-",
 }
+
+
+# Kopfzeilen-Erkennung. Viele Vorlagen fuellen die erste Zeile als Beispiel
+# aus ("antwort1 / true", Typ "multiple") - strukturell sieht sie dann wie
+# eine echte Frage aus. Diese Muster kommen in echten Fragen nicht vor.
+HEADER_NUMBER_WORDS = {"nr", "nr.", "nummer", "no", "no.", "#", "id", "lfd. nr."}
+HEADER_TEXT_WORDS = {"frage", "fragen", "fragetext", "question", "questions",
+                     "text", "aufgabe"}
+HEADER_TEXT_PREFIXES = ("type the question", "hier werden", "hier die frage")
+HEADER_ANSWER_RE = re.compile(
+    r"^(antwort|answer)\s*\d*$"
+    r"|^(option|alternative|antwortm(oe|ö)glichkeit)\s*\d+$", re.I)
+HEADER_FLAG_RE = re.compile(
+    r"^(true\s*/\s*false|wahr\s*/\s*falsch|richtig\s*/\s*falsch|"
+    r"korrekt|richtig\?|correct\?)$", re.I)
+
+
+def is_number(value) -> bool:
+    """Zahl oder Text, der nur aus einer Zahl besteht ("1", " 12 ")."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return True
+    return isinstance(value, str) and value.strip().isdigit()
 
 
 class AnswerFlagError(ValueError):
@@ -122,7 +152,7 @@ class Option:
 class Question:
     number: int
     text: str
-    qtype: str                       # "multiple" | "essay"
+    qtype: str                       # "multiple" | "single" | "essay"
     options: list[Option] = field(default_factory=list)
     row: int = 0
     images: list[QuestionImage] = field(default_factory=list)
@@ -181,6 +211,8 @@ class Layout:
     col_number: int | None
     first_answer: int
     first_row: int
+    header_row: int | None = None   # 1-basiert; None = keine Kopfzeile
+    header_reason: str = ""
 
     def describe(self) -> str:
         col = lambda i: chr(ord("A") + i)
@@ -189,7 +221,47 @@ class Layout:
             parts.append(f"{col(self.col_number)}=Nr")
         parts += [f"{col(self.col_text)}=Frage", f"{col(self.col_type)}=Typ"]
         parts.append(f"Antworten ab {col(self.first_answer)}")
-        return ", ".join(parts) + f", Daten ab Zeile {self.first_row}"
+        text = ", ".join(parts) + f", Daten ab Zeile {self.first_row}"
+        if self.header_row:
+            text += (f" (Zeile {self.header_row} ist die Kopfzeile und wird "
+                     f"nicht als Frage gelesen)")
+        return text
+
+    def header_note(self) -> str:
+        """Ein Satz fuer die Ausgabe - leer, wenn es keine Kopfzeile gibt."""
+        if not self.header_row:
+            return ""
+        return (f"Kopfzeile erkannt: Zeile {self.header_row} "
+                f"({self.header_reason}) - wird uebersprungen. "
+                f"Frage 1 steht in Zeile {self.first_row}.")
+
+
+def header_reason(ws, row: int, col_number: int | None, col_text: int,
+                  first_answer: int, numbered_below: int = 0) -> str:
+    """Warum diese Zeile eine Kopfzeile ist - leer, wenn sie keine ist.
+
+    numbered_below: wie viele Zeilen darunter in der Nummernspalte eine
+    Zahl tragen. Eine Beschriftung ueber durchnummerierten Zeilen ist
+    sicher die Kopfzeile, auch wenn sie nicht "Nr" heisst.
+    """
+    cell = lambda c: ws.cell(row, c + 1).value
+    if col_number is not None:
+        head = cell(col_number)
+        if head is not None and not is_number(head):
+            token = clean_text(head).casefold()
+            if token in HEADER_NUMBER_WORDS or (token and numbered_below >= 2):
+                return f"Nummernspalte enthaelt '{clean_text(head)}'"
+    text = clean_text(cell(col_text)).casefold()
+    if text in HEADER_TEXT_WORDS or text.startswith(HEADER_TEXT_PREFIXES):
+        return f"Fragespalte enthaelt '{clean_text(cell(col_text))[:30]}'"
+    for i in range(MAX_ANSWERS):
+        answer = clean_text(cell(first_answer + i * 2))
+        if answer and HEADER_ANSWER_RE.match(answer):
+            return f"Antwortspalte heisst '{answer}'"
+        flag = clean_text(cell(first_answer + i * 2 + 1))
+        if flag and HEADER_FLAG_RE.match(flag):
+            return f"Spalte '{flag}' ist eine Beschriftung"
+    return ""
 
 
 def detect_layout(ws) -> Layout:
@@ -205,7 +277,7 @@ def detect_layout(ws) -> Layout:
     if not hits:
         raise LayoutError(
             "Keine Typspalte gefunden. Es muss eine Spalte geben, in der pro "
-            "Zeile 'multiple' oder 'freeanswer' bzw. 'essay' steht."
+            "Zeile 'multiple', 'single' oder 'freeanswer' bzw. 'essay' steht."
         )
 
     col_type = max(hits, key=lambda i: (hits[i], -i))
@@ -223,27 +295,42 @@ def detect_layout(ws) -> Layout:
     if col_number is not None:
         numeric = sum(
             1 for r in range(first_row, last_scan + 1)
-            if isinstance(ws.cell(r, col_number + 1).value, (int, float))
+            if is_number(ws.cell(r, col_number + 1).value)
         )
         if numeric == 0:
             col_number = None
 
-    # Manche Vorlagen fuellen die Kopfzeile als Beispiel aus ("antwort1 / true"),
-    # inklusive des Worts "multiple" in der Typspalte. Strukturell ist sie dann
-    # nicht von einer echten Frage zu unterscheiden - erkennbar ist sie nur
-    # daran, dass in der Nummernspalte eine Beschriftung statt einer Zahl steht,
-    # waehrend die folgenden Zeilen durchnummeriert sind.
-    if col_number is not None and first_row < last_scan:
-        head = ws.cell(first_row, col_number + 1).value
-        below = [ws.cell(r, col_number + 1).value
-                 for r in range(first_row + 1, last_scan + 1)]
-        numbered = sum(1 for v in below if isinstance(v, (int, float)))
-        # Beschriftung ("Nr.") ODER leere Zelle, waehrend die Zeilen darunter
-        # durchnummeriert sind - beides heisst: das ist die Kopfzeile.
-        if not isinstance(head, (int, float)) and numbered >= 2:
-            first_row += 1
+    # Kopfzeile pruefen. Manche Vorlagen fuellen sie als Beispiel aus
+    # ("antwort1 / true", inklusive "multiple" in der Typspalte) - dann ist
+    # sie strukturell nicht von einer Frage zu unterscheiden und wuerde als
+    # Frage 1 gelesen. Alle echten Fragen rutschen dadurch um eins nach
+    # hinten, und Meldungen zeigen auf die falsche Frage.
+    first_answer = col_type + 1
+    header_row = None
+    numbered_below = 0
+    if col_number is not None:
+        numbered_below = sum(
+            1 for r in range(first_row + 1, last_scan + 1)
+            if is_number(ws.cell(r, col_number + 1).value))
+    reason = header_reason(ws, first_row, col_number, col_text, first_answer,
+                           numbered_below)
+    if (not reason and col_number is not None and numbered_below >= 2
+            and ws.cell(first_row, col_number + 1).value is None):
+        # Leere Nummernzelle, waehrend die Zeilen darunter durchnummeriert
+        # sind - auch das ist eine Kopfzeile.
+        reason = "Nummernspalte leer, darunter durchnummeriert"
+    if reason:
+        header_row = first_row
+        first_row += 1
+    elif first_row > 1 and any(
+            c.value not in (None, "") for c in ws[first_row - 1]):
+        # Die Typangabe beginnt erst weiter unten: die Zeile darueber ist
+        # die Beschriftung (z.B. "Nr | Frage | Typ").
+        header_row = first_row - 1
+        reason = "Beschriftung ueber der ersten Frage"
 
-    return Layout(col_type, col_text, col_number, col_type + 1, first_row)
+    return Layout(col_type, col_text, col_number, first_answer, first_row,
+                  header_row, reason)
 
 
 def read_questions(path: str, sheet: str | None = None
@@ -277,16 +364,27 @@ def read_questions(path: str, sheet: str | None = None
                             f"- uebersprungen.")
             continue
 
+        # Nummer gleich zu Beginn, damit jede Meldung Frage UND Excel-Zeile
+        # nennt. Mit Kopfzeile liegt Frage 1 in Zeile 2 - "Zeile 2" allein
+        # wird sonst leicht als "Frage 2" gelesen.
+        number = len(questions) + 1
+        raw_number = get(layout.col_number) if layout.col_number is not None \
+            else None
+        if is_number(raw_number):
+            number = (int(raw_number) if isinstance(raw_number, (int, float))
+                      else int(raw_number.strip()))
+        where = f"Frage {number} (Excel-Zeile {rownum})"
+
         qtype = normalise_type(raw_type)
         if qtype is None:
             if clean_text(raw_type):
                 warnings.append(
-                    f"Zeile {rownum}: unbekannter Fragetyp "
+                    f"{where}: unbekannter Fragetyp "
                     f"'{clean_text(raw_type)}' - als 'multiple' behandelt.")
             qtype = "multiple"
 
         options: list[Option] = []
-        if qtype == "multiple":
+        if qtype in ("multiple", "single"):
             for i in range(MAX_ANSWERS):
                 a_col = layout.first_answer + i * 2
                 answer = clean_text(get(a_col))
@@ -294,24 +392,22 @@ def read_questions(path: str, sheet: str | None = None
                     continue
                 options.append(Option(answer, parse_flag(
                     get(a_col + 1),
-                    f"Zeile {rownum}, Spalte {chr(ord('A') + a_col + 1)}")))
+                    f"{where}, Spalte {chr(ord('A') + a_col + 1)}")))
 
             if not options:
                 warnings.append(
-                    f"Zeile {rownum}: 'multiple' ohne Antworten - uebersprungen.")
+                    f"{where}: '{qtype}' ohne Antworten - uebersprungen.")
                 continue
             n_ok = sum(1 for o in options if o.correct)
+            if qtype == "single" and n_ok > 1:
+                warnings.append(
+                    f"{where}: als 'single' angegeben, aber {n_ok} Antworten "
+                    f"sind richtig markiert - als Multiple Choice behandelt.")
+                qtype = "multiple"
             if n_ok == 0:
-                warnings.append(f"Zeile {rownum}: keine richtige Antwort markiert.")
+                warnings.append(f"{where}: keine richtige Antwort markiert.")
             elif n_ok == len(options):
-                warnings.append(f"Zeile {rownum}: ALLE Antworten sind richtig markiert.")
-
-        number = len(questions) + 1
-        if layout.col_number is not None:
-            try:
-                number = int(get(layout.col_number))
-            except (TypeError, ValueError):
-                pass
+                warnings.append(f"{where}: ALLE Antworten sind richtig markiert.")
 
         questions.append(
             Question(number, text, qtype, options, rownum, images))

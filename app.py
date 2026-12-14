@@ -11,11 +11,19 @@ from pathlib import Path
 
 import streamlit as st
 
-from exz.api import BuildError, BuildOptions, convert, points_for
+from exz.api import (
+    BuildError,
+    BuildOptions,
+    apply_single_auto,
+    convert,
+    points_for,
+)
 from exz.excel import AnswerFlagError, LayoutError, read_questions
 from exz.scoring import (
     DEFAULT_DECIMALS,
     DEFAULT_ESSAY_POINTS,
+    DEFAULT_SINGLE_POINTS,
+    DEFAULT_SINGLE_WRONG,
     DEFAULT_TOTAL,
     fmt,
 )
@@ -66,6 +74,25 @@ with st.sidebar:
         value=float(DEFAULT_ESSAY_POINTS), step=0.5, format="%.3g",
     )
 
+    st.markdown("**Single Choice** – eine Antwort wählbar:")
+    single_points = st.number_input(
+        "Punkte für die richtige Antwort",
+        min_value=0.0, max_value=100.0,
+        value=float(DEFAULT_SINGLE_POINTS), step=0.5, format="%.3g",
+    )
+    single_wrong = st.number_input(
+        "Punkte für falsch angekreuzt (oder leer)",
+        min_value=-100.0, max_value=100.0,
+        value=float(DEFAULT_SINGLE_WRONG), step=0.5, format="%.3g",
+    )
+    single_auto = st.checkbox(
+        "Fragen mit genau einer richtigen Antwort als Single Choice",
+        value=False,
+        help="Ohne Haken wird nur Single Choice, was in der Typspalte "
+             "'single' stehen hat. Mit Haken zusätzlich jede "
+             "'multiple'-Frage, bei der genau eine Antwort richtig ist.",
+    )
+
     st.markdown("**Multiple Choice** – fest eingestellt:")
     st.markdown("Ein Punkt je Antwortmöglichkeit.")
     st.markdown(
@@ -89,6 +116,9 @@ with st.sidebar:
 opts = BuildOptions(
     total=None,   # ein Punkt je Antwortmoeglichkeit
     essay_points=float(essay_points),
+    single_points=float(single_points),
+    single_wrong=float(single_wrong),
+    single_auto=bool(single_auto),
     decimals=DEFAULT_DECIMALS,
     negative=False,
     language=sprache,
@@ -122,20 +152,29 @@ if not questions:
     st.error("In der Datei wurden keine Fragen gefunden.")
     st.stop()
 
+umgestellt = apply_single_auto(questions, opts)
+
 counts = {}
 for q in questions:
     counts[q.qtype] = counts.get(q.qtype, 0) + 1
 
 n_images = sum(len(q.images) for q in questions)
 
-spalten = st.columns(4 if n_images else 3)
-spalten[0].metric("Fragen gesamt", len(questions))
-spalten[1].metric("Multiple Choice", counts.get("multiple", 0))
-spalten[2].metric("Offene Fragen", counts.get("essay", 0))
+kacheln = [("Fragen gesamt", len(questions)),
+           ("Multiple Choice", counts.get("multiple", 0)),
+           ("Single Choice", counts.get("single", 0)),
+           ("Offene Fragen", counts.get("essay", 0))]
 if n_images:
-    spalten[3].metric("Bilder", n_images)
+    kacheln.append(("Bilder", n_images))
+for spalte, (titel, wert) in zip(st.columns(len(kacheln)), kacheln):
+    spalte.metric(titel, wert)
 
 st.caption(f"Erkannter Aufbau: {layout.describe()}")
+if layout.header_row:
+    st.info(layout.header_note())
+if umgestellt:
+    st.info(f"{umgestellt} Frage(n) mit genau einer richtigen Antwort "
+            f"werden als Single Choice importiert.")
 
 for warning in warnings:
     st.warning(warning)
@@ -144,14 +183,16 @@ for warning in warnings:
 rows = []
 for q in questions:
     pts = points_for(q, opts)
+    auswahl = q.qtype in ("multiple", "single")
     rows.append({
         "Nr": q.number,
-        "Zeile": q.row,
-        "Art": "Multiple Choice" if q.qtype == "multiple" else "offen",
+        "Excel-Zeile": q.row,
+        "Art": {"multiple": "Multiple Choice",
+                "single": "Single Choice"}.get(q.qtype, "offen"),
         "Antw.": q.n_options or "–",
-        "davon richtig": q.n_correct if q.qtype == "multiple" else "–",
-        "je richtig": de(pts.correct) if q.qtype == "multiple" else "–",
-        "je falsch": de(pts.wrong) if q.qtype == "multiple" else "–",
+        "davon richtig": q.n_correct if auswahl else "–",
+        "je richtig": de(pts.correct) if auswahl else "–",
+        "je falsch": de(pts.wrong) if auswahl else "–",
         "max": de(pts.max_score),
         "Bild": "ja" if q.images else "",
         "Frage": q.text or ("(nur Bild)" if q.images else ""),

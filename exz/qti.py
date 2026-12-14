@@ -14,6 +14,15 @@ Eigenheiten, die eingehalten werden muessen:
   * <global> mit mrAnswersType / evaluationType / allowNegativeOutcome
   * kein <settings>-Block, kein rcardinality
 
+Single Choice (eduExaminer-Typ 12, "Multiple Choice" mit genau einer
+waehlbaren Antwort) folgt dem Demo-Export mit allen Fragetypen:
+  * <material> OHNE label="question", danach die Auswahlliste und ein
+    <settings>-Block mit showquestiontextinsplitview
+  * resprocessing mit genau ZWEI respconditions: "right" verlangt die
+    richtige Antwort und schliesst alle anderen aus (<not>), "wrong" faengt
+    mit <other/> alles Uebrige ab - auch eine leere Abgabe
+  * <global> enthaelt NUR allowNegativeOutcome
+
 Offene Fragen (eduExaminer-Typ 2, "Discursive Writing") sind gegen einen
 Demo-Export mit allen Fragetypen geprueft und sehen anders aus als vermutet:
   * KEIN <response_str> / <render_fib> - offene Fragen haben gar kein
@@ -104,8 +113,30 @@ SPLITVIEW = ("<settings><showquestiontextinsplitview>false"
              "</showquestiontextinsplitview></settings>")
 
 
+def _choice_labels(q: Question) -> list[str]:
+    return [
+        f'<response_label ident="{LETTERS[i]}">'
+        f"<material>{_mattext(opt.text)}</material>"
+        "</response_label>"
+        for i, opt in enumerate(q.options)
+    ]
+
+
 def build_presentation(q: Question, shuffle: bool = False,
                        rows: int = 10) -> str:
+    if q.qtype == "single":
+        # Single Choice: Aufbau wie im echten Export von Typ 12.
+        return (
+            '<?xml version="1.0"?>\n<presentation>'
+            '<version downcompatible="1">1</version>'
+            f"<material>{_mattext_html(question_html(q))}</material>"
+            '<response_lid ident="1">'
+            f'<render_choice shuffle="{"Yes" if shuffle else "No"}">'
+            + "".join(_choice_labels(q))
+            + "</render_choice></response_lid>"
+            f"{SPLITVIEW}"
+            "\n</presentation>\n"
+        )
     if q.qtype != "multiple":
         # Offene Frage: nur der Text, KEIN Antwort-Element, Editor aktiv.
         return (
@@ -148,6 +179,30 @@ def build_evaluation(
     q: Question, pts: Points, allow_negative: bool = False
 ) -> str:
     """<resprocessing> mit den Punkten - der Grund fuer den ganzen Umweg."""
+    if q.qtype == "single":
+        # "right": genau die richtige Antwort gewaehlt, keine andere.
+        # "wrong": alles andere, auch nichts gewaehlt.
+        conditions = "".join(
+            f'<varequal respident="1">{LETTERS[i]}</varequal>' if opt.correct
+            else f'<not><varequal respident="1">{LETTERS[i]}</varequal></not>'
+            for i, opt in enumerate(q.options)
+        )
+        return (
+            '<?xml version="1.0"?>\n<resprocessing>'
+            "<outcomes><decvar/></outcomes>"
+            "<global><allowNegativeOutcome>"
+            f"{1 if allow_negative else 0}"
+            "</allowNegativeOutcome></global>"
+            '<respcondition title="right">'
+            f"<conditionvar>{conditions}</conditionvar>"
+            f'<setvar action="Set">{fmt(pts.correct)}</setvar>'
+            '<displayfeedback linkrefid="right"/></respcondition>'
+            '<respcondition title="wrong">'
+            "<conditionvar><other/></conditionvar>"
+            f'<setvar action="Add">{fmt(pts.wrong)}</setvar>'
+            '<displayfeedback linkrefid="wrong"/></respcondition>'
+            "</resprocessing>\n"
+        )
     if q.qtype != "multiple":
         # Offene Frage: eine einzige Bedingung mit der erreichbaren Punktzahl,
         # korrigiert wird von Hand. <global> nur mit allowNegativeOutcome.

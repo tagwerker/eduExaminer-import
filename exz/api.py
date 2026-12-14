@@ -20,11 +20,14 @@ from .qti import build_evaluation, build_presentation
 from .scoring import (
     DEFAULT_DECIMALS,
     DEFAULT_ESSAY_POINTS,
+    DEFAULT_SINGLE_POINTS,
+    DEFAULT_SINGLE_WRONG,
     DEFAULT_TOTAL,
     POINTS_PER_OPTION,
     Points,
     compute,
     compute_essay,
+    compute_single,
 )
 
 SCORE_HINTS = (
@@ -39,10 +42,12 @@ NS = uuid.UUID("6f1c0a1e-0000-4000-8000-000000000001")
 
 # exm_question_types_id aus echten Exporten:
 #   13 = Multiple Response (mehrere richtige Antworten moeglich)
+#   12 = Multiple Choice (genau eine Antwort waehlbar) - hier "Single Choice"
 #    2 = Discursive Writing (offene Frage, Korrektur von Hand)
-PREFERRED_TYPE_IDS = {"multiple": 13, "essay": 2}
+PREFERRED_TYPE_IDS = {"multiple": 13, "single": 12, "essay": 2}
 
-TYPE_LABELS = {"multiple": "Multiple Choice", "essay": "offene Fragen"}
+TYPE_LABELS = {"multiple": "Multiple Choice", "single": "Single Choice",
+               "essay": "offene Fragen"}
 
 
 class BuildError(Exception):
@@ -79,6 +84,10 @@ def classify_prototype(question: dict, pres_field: str) -> str | None:
         return None
     xml = b64_decode_text(revs[0].get(pres_field)) or ""
     if "<response_lid" in xml and "<render_choice" in xml:
+        # Typ 12 sieht strukturell gleich aus, waehlt aber nur EINE Antwort -
+        # als Bauplan fuer Multiple Response waere er falsch.
+        if question.get("exm_question_types_id") == PREFERRED_TYPE_IDS["single"]:
+            return "single"
         return "multiple"
     if "<response_" not in xml and "<render_" not in xml:
         return "essay"
@@ -210,6 +219,9 @@ class BuildOptions:
     minus: float | None = None
     negative: bool = False
     shuffle: bool = False
+    single_points: float = DEFAULT_SINGLE_POINTS   # Single Choice richtig
+    single_wrong: float = DEFAULT_SINGLE_WRONG     # Single Choice falsch/leer
+    single_auto: bool = False   # "multiple" mit genau 1 richtigen -> Single
     title_format: str = "Frage {nr:02d}"
     presentation_field: str = "presentation"
     score_field: str | None = None
@@ -252,8 +264,24 @@ def question_total(question: Question, opts: BuildOptions) -> float:
     return max(1, question.n_options) * POINTS_PER_OPTION
 
 
+def apply_single_auto(questions: list[Question], opts: BuildOptions) -> int:
+    """Optional: Multiple-Choice-Fragen mit genau EINER richtigen Antwort als
+    Single Choice fuehren. Gibt die Zahl der umgestellten Fragen zurueck."""
+    if not opts.single_auto:
+        return 0
+    changed = 0
+    for q in questions:
+        if q.qtype == "multiple" and q.n_correct == 1:
+            q.qtype = "single"
+            changed += 1
+    return changed
+
+
 def points_for(question: Question, opts: BuildOptions) -> Points:
-    """Punkte je Frage - offene Fragen bekommen eine feste Punktzahl."""
+    """Punkte je Frage - offene Fragen und Single Choice haben feste Werte."""
+    if question.qtype == "single":
+        return compute_single(question.n_options, opts.single_points,
+                              opts.single_wrong, opts.decimals)
     if question.qtype != "multiple":
         return compute_essay(opts.essay_points, opts.decimals)
     return compute(question.n_options, question.n_correct,
@@ -305,7 +333,8 @@ def build_exz(
     missing = sorted(needed - set(prototypes))
     if missing:
         names = {"essay": "offene Frage (Essay)",
-                 "multiple": "Multiple Choice / Multiple Response"}
+                 "multiple": "Multiple Choice / Multiple Response",
+                 "single": "Single Choice (eduExaminer: Multiple Choice, Typ 12)"}
         raise BuildError(
             "Die Strukturvorlage enthaelt keine Frage vom Typ "
             + ", ".join(names.get(m, m) for m in missing)
@@ -375,7 +404,9 @@ def convert(
     sheet: str | None = None,
 ) -> BuildResult:
     """Ein Aufruf von der Excel-Datei bis zu den fertigen EXZ-Bytes."""
+    opts = opts or BuildOptions()
     questions, warnings, layout = read_workbook(source, sheet)
+    apply_single_auto(questions, opts)
     result = build_exz(questions, template, opts)
     result.warnings = warnings
     result.layout = layout
